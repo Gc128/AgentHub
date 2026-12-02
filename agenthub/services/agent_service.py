@@ -61,7 +61,31 @@ _DEV_RE = re.compile(
     r"todo|list|app|review|code|implement|create|build|fix|preview",
     re.I,
 )
-_PREVIEW_REQUEST_RE = re.compile(r"@previewagent\b", re.I)
+_PREVIEW_REQUEST_RE = re.compile(
+    r"@previewagent\b|(?:打开|给我|提供|查看|让我|想要|然后|并|顺便)\s*(?:一个|一下)?预览|"
+    r"(?:看看|看一[下眼])(?:页面|效果|结果)|(?:完成|做完|生成)后\s*(?:让|给)我看|"
+    r"\b(?:open|show|include|provide)\b[^.\n]{0,25}\bpreview\b",
+    re.I,
+)
+_PREVIEW_OPT_OUT_RE = re.compile(
+    r"(?:不要|无需|不用|不需要|不必)\s*(?:打开|提供)?\s*预览|\b(?:no|without)\s+(?:a\s+)?preview\b",
+    re.I,
+)
+_PREVIEW_VERSION_RE = re.compile(r"\b(?:changeset_([0-9a-f]{6,12})|([0-9a-f]{10,12}))\b", re.I)
+_WORKSPACE_PREVIEW_RE = re.compile(r"正式|workspace\s+(?:version|preview)|live version", re.I)
+_HISTORICAL_PREVIEW_RE = re.compile(
+    r"历史|上(?:一)?次合入|最近(?:已)?合入|最新(?:已)?合入|last promoted", re.I
+)
+_PREVIOUS_PREVIEW_RE = re.compile(
+    r"上一版|上个版本|上一个(?:已合入的?)?版本|previous version", re.I
+)
+_LIST_PREVIEW_RE = re.compile(
+    r"(?:历史|已合入).{0,16}(?:有哪[些几]|列表|清单|列出)|"
+    r"(?:有哪些|列出|查看所有).{0,12}(?:历史|已合入).{0,8}版本|\blist\s+(?:historical\s+)?versions\b",
+    re.I,
+)
+_UNSPECIFIED_PREVIEW_RE = re.compile(r"旧版|之前那版|刚才那版", re.I)
+_CANDIDATE_PREVIEW_RE = re.compile(r"候选|\bcandidate\b", re.I)
 
 _RESERVED_AGENT_IDS = {
     AGENT_ORCHESTRATOR,
@@ -183,7 +207,10 @@ class AgentService:
             if agent_id == AGENT_PREVIEW and self._change_set_service is not None:
                 raw_artifacts = input_data.context.get("prior_artifacts", [])
                 prior_artifacts = raw_artifacts if isinstance(raw_artifacts, list) else []
-                return await self._build_manual_preview(input_data, prior_artifacts)
+                try:
+                    return await self._build_manual_preview(input_data, prior_artifacts)
+                except AgentHubError as exc:
+                    return self._build_agent_error_result(AGENT_PREVIEW, exc)
             agent = await self._get_agent_adapter(agent_id)
             return await agent.run(input_data)
         except NotFoundError:
@@ -426,7 +453,7 @@ class AgentService:
                 )
                 return _ensure_required_harness_tasks(
                     OrchestratorDecision.model_validate(decision),
-                    include_preview=bool(_PREVIEW_REQUEST_RE.search(input_data.user_message)),
+                    include_preview=_requests_preview(input_data.user_message),
                 )
             except (RealAgentSchemaError, ValidationError) as exc:
                 raise AgentExecutionError(
@@ -435,6 +462,9 @@ class AgentService:
             except RealAgentUnavailableError as exc:
                 raise AgentExecutionError(str(exc)) from exc
         plan = create_plan(input_data.user_message)
+        plan = _ensure_plan_has_required_harness_tasks(
+            plan, include_preview=_requests_preview(input_data.user_message)
+        )
         if _has_child_agent_tasks(plan):
             return OrchestratorDecision(
                 mode="plan",
@@ -512,6 +542,7 @@ class AgentService:
             if include_plan_result
             else []
         )
+        preview_task = _preview_after_review(plan) if self._change_set_service is not None else None
         history = _history_with_results(input_data.history, input_data.conversation_id, results)
         prior_artifacts = _artifact_payloads(results)
         report = ExecutionReport(plan_summary=plan.summary)
@@ -527,6 +558,8 @@ class AgentService:
         )
 
         for task in _child_tasks(plan):
+            if task is preview_task:
+                continue
             task_result = await self._run_harness_step(
                 task=task,
                 input_data=pipeline_input,
@@ -560,6 +593,8 @@ class AgentService:
             report=report,
         )
         results.extend(repair_results)
+        if preview_task is not None:
+            results.append(await self._preview_pipeline_result(pipeline_input, prior_artifacts))
         return results
 
     async def _stream_orchestrator_entry(
@@ -596,6 +631,7 @@ class AgentService:
         include_plan_result: bool = True,
     ) -> AsyncIterator[AgentStreamEvent]:
         results: list[AgentRunResult] = []
+        preview_task = _preview_after_review(plan) if self._change_set_service is not None else None
         if include_plan_result:
             plan_result = self._build_orchestrator_plan_result(input_data, plan, plan_content)
             yield (
@@ -620,6 +656,8 @@ class AgentService:
         )
 
         for task in _child_tasks(plan):
+            if task is preview_task:
+                continue
             if task.agent_id == AGENT_REVIEW:
                 yield (
                     "validation_started",
@@ -694,6 +732,20 @@ class AgentService:
         for result in repair_results:
             async for event in self._stream_result(result):
                 yield event
+        if preview_task is not None:
+            result = await self._preview_pipeline_result(pipeline_input, prior_artifacts)
+            async for event in self._stream_result(result):
+                yield event
+
+    async def _preview_pipeline_result(
+        self, input_data: AgentRunInput, prior_artifacts: list[dict[str, Any]]
+    ) -> AgentRunResult:
+        try:
+            if _change_set_id_from_artifacts(prior_artifacts) is None:
+                raise NotFoundError("preview_not_available", "本轮没有生成可预览的候选版本。")
+            return await self._build_manual_preview(input_data, prior_artifacts)
+        except AgentHubError as exc:
+            return self._build_agent_error_result(AGENT_PREVIEW, exc)
 
     async def _run_auto_fix_cycle(
         self,
@@ -1243,62 +1295,150 @@ class AgentService:
     ) -> AgentRunResult:
         if self._change_set_service is None:
             raise AgentExecutionError("Candidate preview is not configured.")
+        service = self._change_set_service
+        workspace_id = input_data.workspace_id
         change_set_id = _change_set_id_from_artifacts(prior_artifacts)
-        if change_set_id is None:
-            change_set_id = _optional_string(input_data.context.get("change_set_id"))
+        message = input_data.user_message
         candidate: ChangeSet | None = None
         if change_set_id is not None:
-            candidate = await self._change_set_service.get(
-                input_data.workspace_id,
-                change_set_id,
-            )
-        else:
-            candidates = await self._change_set_service.list(input_data.workspace_id)
-            candidate = next(
-                (
-                    item
-                    for item in sorted(candidates, key=lambda item: item.created_at, reverse=True)
-                    if item.entry_path and item.status not in {"promoted", "rejected", "conflicted"}
-                ),
-                None,
-            )
-        if candidate is not None and candidate.entry_path:
-            data: dict[str, object] = {
-                "preview_status": "available",
-                "scope": "candidate",
-                "workspace_id": input_data.workspace_id,
-                "change_set_id": candidate.id,
-                "entry_path": candidate.entry_path,
-            }
-            content = "候选隔离预览已准备。该入口仅供人工查看，不执行浏览器自动验证。"
-        else:
-            entry_path = self._change_set_service.workspace_entry_path(input_data.workspace_id)
-            if entry_path is None:
-                raise AgentHubError(
-                    "preview_not_available",
-                    "当前候选和正式 Workspace 都没有可预览的 HTML 入口。",
-                    status_code=404,
+            candidate = await service.get(workspace_id, change_set_id)
+        elif match := _PREVIEW_VERSION_RE.search(message):
+            version = (match[1] or match[2]).lower()
+            matches = [
+                item
+                for item in await service.list(workspace_id)
+                if item.id.removeprefix("changeset_").startswith(version)
+            ]
+            if len(matches) != 1:
+                raise NotFoundError(
+                    "preview_version_not_found",
+                    "找不到唯一匹配的版本，请在当前会话中引用对应卡片或输入完整 Change Set ID。",
                 )
-            data = {
-                "preview_status": "available",
-                "scope": "workspace",
-                "workspace_id": input_data.workspace_id,
-                "entry_path": entry_path,
-            }
-            content = "正式 Workspace 预览入口已准备。该入口仅供人工查看。"
+            candidate = matches[0]
+        elif _LIST_PREVIEW_RE.search(message):
+            return await self._list_historical_previews(service, workspace_id)
+        elif (
+            _HISTORICAL_PREVIEW_RE.search(message)
+            or _PREVIOUS_PREVIEW_RE.search(message)
+            or not _WORKSPACE_PREVIEW_RE.search(message)
+        ):
+            candidate = await self._select_manual_preview_version(service, input_data)
+
+        if candidate is not None:
+            artifact = _candidate_preview_artifact(service, candidate)
+            label = "历史版本" if artifact.data["scope"] == "historical" else "候选版"
+            content = f"已准备{label}预览（`{candidate.id}`）。"
+        else:
+            entry_path = service.workspace_entry_path(workspace_id)
+            if entry_path is None:
+                raise NotFoundError(
+                    "preview_not_available", "正式 Workspace 没有可预览的 HTML 入口。"
+                )
+            artifact = Artifact(
+                id=f"artifact-preview-{workspace_id}",
+                type="preview",
+                title="页面预览",
+                data={
+                    "preview_status": "available",
+                    "scope": "workspace",
+                    "workspace_id": workspace_id,
+                    "entry_path": entry_path,
+                },
+            )
+            content = "已准备当前正式版预览（Workspace）。"
         return AgentRunResult(
             agent_id=AGENT_PREVIEW,
             content=content,
-            artifacts=[
-                Artifact(
-                    id=f"artifact-preview-{candidate.id if candidate else input_data.workspace_id}",
-                    type="preview",
-                    title="Manual preview",
-                    data=data,
-                )
-            ],
-            next_actions=[],
+            artifacts=[artifact],
         )
+
+    async def _list_historical_previews(
+        self, service: ChangeSetService, workspace_id: str
+    ) -> AgentRunResult:
+        versions = _promoted_versions(await service.list(workspace_id))
+        if not versions:
+            return AgentRunResult(agent_id=AGENT_PREVIEW, content="当前还没有已合入的历史版本。")
+
+        lines: list[str] = []
+        artifacts: list[Artifact] = []
+        seen: dict[str, str] = {}
+        by_id = {item.id: item for item in versions}
+        for version in versions:
+            original = _preview_version_origin(version, by_id)
+            duplicate = seen.get(original)
+            seen.setdefault(original, version.id)
+            detail = f" · 与 `{duplicate}` 是同版代码" if duplicate else ""
+            if version.review_report:
+                summary = " ".join(version.review_report.summary.split())
+                detail += f" · {summary[:96]}{'…' if len(summary) > 96 else ''}"
+            try:
+                artifacts.append(_candidate_preview_artifact(service, version))
+            except AgentHubError:
+                detail += " · 预览文件不可用"
+            lines.append(f"- `{version.id}`{detail}")
+        return AgentRunResult(
+            agent_id=AGENT_PREVIEW,
+            content=f"共 {len(versions)} 条合入记录，按合入时间从新到旧排列。\n\n"
+            + "\n".join(lines),
+            artifacts=artifacts,
+        )
+
+    async def _select_manual_preview_version(
+        self, service: ChangeSetService, input_data: AgentRunInput
+    ) -> ChangeSet | None:
+        workspace_id = input_data.workspace_id
+        context = input_data.context
+        target_id = _optional_string(context.get("change_set_id")) or _optional_string(
+            context.get("reply_to_change_set_id")
+        )
+        if target_id is not None:
+            return await service.get(workspace_id, target_id)
+
+        candidates = await service.list(workspace_id)
+        message = input_data.user_message
+        if reply_to_id := _optional_string(context.get("reply_to_id")):
+            target = max(
+                (item for item in candidates if item.source_message_id == reply_to_id),
+                key=lambda item: item.created_at,
+                default=None,
+            )
+            if target is not None:
+                return target
+            raise NotFoundError("preview_version_not_found", "引用的消息没有对应的页面版本。")
+        if _PREVIOUS_PREVIEW_RE.search(message):
+            versions = _promoted_versions(candidates)
+            if versions:
+                by_id = {item.id: item for item in versions}
+                latest_origin = _preview_version_origin(versions[0], by_id)
+                for version in versions[1:]:
+                    if _preview_version_origin(version, by_id) != latest_origin:
+                        return version
+            raise NotFoundError("preview_version_not_found", "没有更早的一份不同的已合入版本。")
+        if _HISTORICAL_PREVIEW_RE.search(message):
+            versions = _promoted_versions(candidates)
+            if versions:
+                return versions[0]
+            raise NotFoundError(
+                "preview_version_not_found", "当前 Workspace 没有已合入的历史版本。"
+            )
+        if _UNSPECIFIED_PREVIEW_RE.search(message):
+            raise NotFoundError(
+                "preview_version_not_found",
+                "请引用要查看的版本卡片、输入 Change Set ID，或先问「历史版本有哪些」。",
+            )
+
+        target = max(
+            (
+                item
+                for item in candidates
+                if item.entry_path and item.status not in {"promoted", "rejected", "conflicted"}
+            ),
+            key=lambda item: item.created_at,
+            default=None,
+        )
+        if target is None and _CANDIDATE_PREVIEW_RE.search(message):
+            raise NotFoundError("preview_version_not_found", "当前没有可预览的候选版本。")
+        return target
 
     async def _stream_result(self, result: AgentRunResult) -> AsyncIterator[AgentStreamEvent]:
         yield ("agent_started", {"agent_id": result.agent_id})
@@ -1404,8 +1544,7 @@ def _ensure_required_harness_tasks(
 
 def _direct_code_change_set_plan(user_message: str) -> OrchestratorPlan:
     """Wrap a direct Code Agent request in the same guarded delivery pipeline."""
-    del user_message
-    return OrchestratorPlan(
+    plan = OrchestratorPlan(
         summary="Direct Code Agent request with static safety and Review gates",
         tasks=[
             AgentTask(
@@ -1426,6 +1565,9 @@ def _direct_code_change_set_plan(user_message: str) -> OrchestratorPlan:
                 description="The candidate implements the user's requested static Web change.",
             )
         ],
+    )
+    return _ensure_plan_has_required_harness_tasks(
+        plan, include_preview=_requests_preview(user_message)
     )
 
 
@@ -1485,9 +1627,6 @@ def _ensure_plan_has_required_harness_tasks(
     if not any(task.agent_id == AGENT_CODE for task in tasks):
         return plan
 
-    explicitly_requested_previews = (
-        [task for task in tasks if task.agent_id == AGENT_PREVIEW] if include_preview else []
-    )
     base_tasks = [task for task in tasks if task.agent_id not in {AGENT_REVIEW, AGENT_PREVIEW}]
     last_code_task_id = next(
         task.task_id for task in reversed(base_tasks) if task.agent_id == AGENT_CODE
@@ -1507,16 +1646,33 @@ def _ensure_plan_has_required_harness_tasks(
     elif not review_task.depends_on:
         review_task = review_task.model_copy(update={"depends_on": [last_code_task_id]})
 
-    preview_tasks = [
-        task.model_copy(update={"depends_on": task.depends_on or [review_task.task_id]})
-        for task in explicitly_requested_previews
-    ]
+    guarded_tasks = [*base_tasks, review_task]
+    if include_preview:
+        preview_task = next((task for task in tasks if task.agent_id == AGENT_PREVIEW), None)
+        guarded_tasks.append(
+            AgentTask(
+                task_id=preview_task.task_id if preview_task else "task-preview",
+                agent_id=AGENT_PREVIEW,
+                instruction="在审查和必要的修复结束后，提供本轮候选版本的人工预览。",
+                depends_on=[review_task.task_id],
+            )
+        )
 
     return OrchestratorPlan(
         summary=plan.summary or "AgentHub guarded harness plan",
-        tasks=[*base_tasks, review_task, *preview_tasks],
+        tasks=guarded_tasks,
         acceptance_criteria=plan.acceptance_criteria,
     )
+
+
+def _requests_preview(message: str) -> bool:
+    return bool(_PREVIEW_REQUEST_RE.search(message) and not _PREVIEW_OPT_OUT_RE.search(message))
+
+
+def _preview_after_review(plan: OrchestratorPlan) -> AgentTask | None:
+    if AGENT_CODE in plan.agent_ids:
+        return next((task for task in plan.tasks if task.agent_id == AGENT_PREVIEW), None)
+    return None
 
 
 def _build_guarded_harness_content(plan: OrchestratorPlan) -> str:
@@ -1598,6 +1754,50 @@ def _history_with_results(
 
 def _artifact_payloads(results: list[AgentRunResult]) -> list[dict[str, Any]]:
     return [artifact.model_dump(mode="json") for result in results for artifact in result.artifacts]
+
+
+def _promoted_versions(candidates: list[ChangeSet]) -> list[ChangeSet]:
+    return sorted(
+        (item for item in candidates if item.promoted_at is not None),
+        key=lambda item: item.promoted_at or item.created_at,
+        reverse=True,
+    )
+
+
+def _preview_version_origin(version: ChangeSet, by_id: dict[str, ChangeSet]) -> str:
+    """Follow reapplications only when both the baseline and file changes agree."""
+    seen = {version.id}
+    while version.parent_change_set_id and version.parent_change_set_id not in seen:
+        parent = by_id.get(version.parent_change_set_id)
+        if (
+            parent is None
+            or parent.base_snapshot_sha256 != version.base_snapshot_sha256
+            or {(file.path, file.operation, file.after_sha256) for file in parent.files}
+            != {(file.path, file.operation, file.after_sha256) for file in version.files}
+        ):
+            break
+        seen.add(parent.id)
+        version = parent
+    return version.id
+
+
+def _candidate_preview_artifact(service: ChangeSetService, candidate: ChangeSet) -> Artifact:
+    if not candidate.entry_path:
+        raise NotFoundError("preview_not_available", "这个版本没有可预览的 HTML 入口。")
+    service.get_preview_file_bytes(candidate, candidate.entry_path)
+    historical = candidate.status in {"promoted", "rejected", "conflicted"}
+    return Artifact(
+        id=f"artifact-preview-{candidate.id}",
+        type="preview",
+        title="页面预览",
+        data={
+            "preview_status": "available",
+            "scope": "historical" if historical else "candidate",
+            "workspace_id": candidate.workspace_id,
+            "change_set_id": candidate.id,
+            "entry_path": candidate.entry_path,
+        },
+    )
 
 
 def _change_set_id_from_artifacts(artifacts: list[dict[str, Any]]) -> str | None:

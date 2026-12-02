@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import hashlib
+import logging
 import os
 import shutil
 from collections.abc import Sequence
@@ -348,7 +349,10 @@ class ChangeSetService:
             }
         )
         await self._repository.save(promoted)
-        self._remove_staging_dir(change_set.id)
+        if change_set.entry_path:
+            self._archive_preview_snapshot(change_set.id)
+        else:
+            self._remove_staging_dir(change_set.id)
         return ChangeSetActionResponse(change_set=promoted, message="Change set promoted.")
 
     async def assert_candidate_integrity(
@@ -569,9 +573,8 @@ class ChangeSetService:
     def get_preview_file_bytes(self, change_set: ChangeSet, path: str) -> bytes:
         """Read the exact candidate snapshot that static inspection and Review used.
 
-        Active candidates are served from staging. Terminal snapshots may outlive
-        their staging directory, so their preview falls back to immutable
-        ``after_content`` instead of the mutable formal workspace.
+        Use staging or the archived snapshot for a promoted change set, then
+        fall back to its immutable changed files for older or expired snapshots.
         """
         try:
             return self.get_staged_file_bytes(change_set.id, path)
@@ -593,6 +596,15 @@ class ChangeSetService:
             (item for item in change_set.files if item.path == normalized_path),
             None,
         )
+        if file_record is None and change_set.status == "promoted":
+            snapshot = self._preview_snapshot_dir(change_set.id)
+            try:
+                archived_file = resolve_workspace_path(snapshot, normalized_path)
+            except WorkspacePathError as exc:
+                raise BadRequestError("invalid_workspace_path", str(exc)) from exc
+            if archived_file.is_file():
+                return archived_file.read_bytes()
+
         if (
             file_record is None
             or file_record.operation != "upsert"
@@ -827,6 +839,23 @@ class ChangeSetService:
         target = self.staging_dir(change_set_id)
         if target.exists():
             shutil.rmtree(target)
+
+    def _archive_preview_snapshot(self, change_set_id: str) -> None:
+        try:
+            snapshot = self._preview_snapshot_dir(change_set_id)
+            snapshot.parent.mkdir(parents=True, exist_ok=True)
+            self.staging_dir(change_set_id).replace(snapshot)
+        except (BadRequestError, OSError) as exc:
+            logging.getLogger(__name__).warning(
+                "Could not archive preview for %s: %s", change_set_id, exc
+            )
+
+    def _preview_snapshot_dir(self, change_set_id: str) -> Path:
+        try:
+            directory = resolve_workspace_path(self._preview_artifact_root, change_set_id)
+            return resolve_workspace_path(directory, "snapshot")
+        except WorkspacePathError as exc:
+            raise BadRequestError("invalid_change_set_id", str(exc)) from exc
 
     def cleanup_expired_artifacts(self, now_timestamp: float | None = None) -> None:
         now = now_timestamp if now_timestamp is not None else datetime.now(UTC).timestamp()

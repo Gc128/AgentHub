@@ -198,20 +198,24 @@ export function MessageArtifactActions({
         if (artifact.type === 'preview') {
           const changeSetId = getArtifactString(artifact, 'change_set_id')
           const changeSet = changeSets.find((item) => item.id === changeSetId)
-          const scope = getArtifactString(artifact, 'scope', 'candidate')
+          const scope = getArtifactString(artifact, 'scope', changeSetId ? 'candidate' : 'workspace')
           const entryPath =
             changeSet?.entry_path ?? getArtifactString(artifact, 'entry_path')
-          const previewUrl = scope === 'candidate' && changeSetId
-            ? getCandidatePreviewUrl(
-                changeSetId,
-                entryPath,
-              )
-            : getWorkspacePreviewUrl(entryPath)
+          const historical =
+            scope === 'historical' ||
+            ['promoted', 'rejected', 'conflicted'].includes(changeSet?.status ?? '')
+          const versionLabel = scope === 'workspace' ? '正式版' : historical ? '历史版本' : '候选版'
+          const previewUrl =
+            scope === 'workspace'
+              ? getWorkspacePreviewUrl(entryPath)
+              : changeSetId
+                ? getCandidatePreviewUrl(changeSetId, entryPath)
+                : ''
           return (
             <div className="message-artifact-action" key={artifact.id}>
               <Tag className="artifact-type">{artifact.type}</Tag>
               <span>{label}</span>
-              <Tag>人工预览</Tag>
+              <Tag>{versionLabel}</Tag>
               <Button
                 disabled={!previewUrl}
                 icon={<EyeOutlined />}
@@ -257,7 +261,7 @@ export function MessageArtifactActions({
                     }
                     size="small"
                   >
-                    候选预览
+                    {['promoted', 'rejected', 'conflicted'].includes(status) ? '历史预览' : '候选预览'}
                   </Button>
                 ) : null}
                 <Button

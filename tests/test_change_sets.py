@@ -65,6 +65,10 @@ async def test_candidate_stays_isolated_until_promote_and_reverts_as_group(
         workspace_id,
         WorkspaceFileWriteRequest(path="index.html", content=original),
     )
+    await workspace_service.write_file(
+        workspace_id,
+        WorkspaceFileWriteRequest(path="styles.css", content="body { color: red; }"),
+    )
 
     change_set = await service.create_from_artifacts(
         conversation_id="conv-1",
@@ -92,6 +96,13 @@ async def test_candidate_stays_isolated_until_promote_and_reverts_as_group(
     assert not service.staging_dir(change_set.id).exists()
     assert service.get_preview_file_bytes(promoted.change_set, "index.html") == (
         candidate.encode("utf-8")
+    )
+    await workspace_service.write_file(
+        workspace_id,
+        WorkspaceFileWriteRequest(path="styles.css", content="body { color: blue; }"),
+    )
+    assert service.get_preview_file_bytes(promoted.change_set, "styles.css") == (
+        b"body { color: red; }"
     )
     records = await workspace_service.list_applied_diffs(workspace_id)
     assert {record.change_set_id for record in records} == {change_set.id}

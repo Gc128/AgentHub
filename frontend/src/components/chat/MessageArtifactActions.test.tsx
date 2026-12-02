@@ -5,13 +5,14 @@ import type { Artifact, ChangeSet } from '../../types/api'
 import { MessageArtifactActions } from './MessageArtifactActions'
 
 describe('MessageArtifactActions trusted preview URL', () => {
-  it('ignores a model supplied preview_url and opens the backend route', () => {
+  it('labels historical versions and opens their backend route', () => {
     const artifact: Artifact = {
       id: 'preview-1',
       type: 'preview',
       title: 'Preview',
       data: {
         change_set_id: 'changeset-1',
+        scope: 'historical',
         preview_url: 'https://preview.example.com/hallucinated',
       },
       created_at: new Date().toISOString(),
@@ -36,12 +37,13 @@ describe('MessageArtifactActions trusted preview URL', () => {
         getCandidatePreviewUrl={(changeSetId) =>
           `http://127.0.0.1:8000/api/change-sets/${changeSetId}/preview-page`
         }
-        getWorkspacePreviewUrl={() => ''}
+        getWorkspacePreviewUrl={() => 'http://127.0.0.1:8000/api/formal-preview'}
         onPromoteChangeSet={vi.fn()}
         promotingChangeSetId={null}
       />,
     )
 
+    expect(screen.getByText('历史版本')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /打开预览/ }))
     expect(open).toHaveBeenCalledWith(
       'http://127.0.0.1:8000/api/change-sets/changeset-1/preview-page',

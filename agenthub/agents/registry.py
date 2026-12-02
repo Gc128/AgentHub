@@ -125,8 +125,10 @@ Rules:
 - Code tasks produce complete candidate files, never diffs or browser checks.
 - Review tasks inspect the staged candidate and acceptance coverage.
 - Preview Agent only provides a trusted manual preview entry and never reports validation status.
-- If a plan includes code-agent, always include review-agent. Include preview-agent only when
-  the user explicitly asks to view or preview the result.
+- If a plan includes code-agent, always include review-agent. Include preview-agent only
+  when the user asks to see the result in the browser or preview the page. Natural-language
+  requests count; an @mention is not required. Place preview after review.
+- For a preview-only request, plan just preview-agent and do not generate or review code.
 """.strip()
 
 

@@ -143,7 +143,6 @@ class MessageService:
                 result_payload = data.get("result")
                 if isinstance(result_payload, dict):
                     agent_result = self._agent_result_from_payload(result_payload)
-                    error_payload = data.get("error")
                     agent_message = Message(
                         id=new_id("msg"),
                         conversation_id=conversation_id,
@@ -165,6 +164,7 @@ class MessageService:
                     continue
             if event == "agent_failed":
                 result_payload = data.get("result")
+                error_payload = data.get("error")
                 if isinstance(result_payload, dict):
                     agent_result = self._agent_result_from_payload(result_payload)
                     agent_message = Message(
@@ -258,6 +258,7 @@ class MessageService:
             workspace_id=conversation.workspace_id,
             user_message=target_message.content,
             history=history_before_target,
+            reply_to_id=target_message.reply_to_id,
         )
         agent_messages: list[Message] = []
         stream_input = AgentRunInput(
@@ -279,7 +280,6 @@ class MessageService:
                 result_payload = data.get("result")
                 if isinstance(result_payload, dict):
                     agent_result = self._agent_result_from_payload(result_payload)
-                    error_payload = data.get("error")
                     agent_message = Message(
                         id=new_id("msg"),
                         conversation_id=conversation_id,
@@ -302,6 +302,7 @@ class MessageService:
                     continue
             if event == "agent_failed":
                 result_payload = data.get("result")
+                error_payload = data.get("error")
                 if isinstance(result_payload, dict):
                     agent_result = self._agent_result_from_payload(result_payload)
                     agent_message = Message(
@@ -365,21 +366,35 @@ class MessageService:
         reply_to_id: str | None = None,
     ) -> tuple[list[Message], dict[str, object]]:
         if self._memory_context_service is None:
-            return _active_history(history), await self._build_context(
-                conversation_id, reply_to_id=reply_to_id
+            prepared_history = _active_history(history)
+            context = await self._build_context(conversation_id, reply_to_id=reply_to_id)
+        else:
+            pinned = await self._message_repository.list_pinned_by_conversation(conversation_id)
+            prepared = await self._memory_context_service.prepare(
+                conversation_id=conversation_id,
+                workspace_id=workspace_id,
+                user_message=user_message,
+                messages=history,
+                pinned_messages=pinned,
             )
-        pinned = await self._message_repository.list_pinned_by_conversation(conversation_id)
-        prepared = await self._memory_context_service.prepare(
-            conversation_id=conversation_id,
-            workspace_id=workspace_id,
-            user_message=user_message,
-            messages=history,
-            pinned_messages=pinned,
-        )
-        context = dict(prepared.context)
+            prepared_history = prepared.history
+            context = dict(prepared.context)
         if reply_to_id is not None:
             context["reply_to_id"] = reply_to_id
-        return prepared.history, context
+            for message in history:
+                if message.id != reply_to_id or message.deleted_at is not None:
+                    continue
+                for artifact in reversed(message.artifacts):
+                    change_set_id = artifact.data.get("change_set_id")
+                    if (
+                        artifact.type in {"change_set", "preview", "file", "diff"}
+                        and isinstance(change_set_id, str)
+                        and change_set_id
+                    ):
+                        context["reply_to_change_set_id"] = change_set_id
+                        break
+                break
+        return prepared_history, context
 
 
 def _active_history(messages: list[Message]) -> list[Message]:

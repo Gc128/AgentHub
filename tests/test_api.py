@@ -1,3 +1,4 @@
+import json
 import os
 
 from fastapi.testclient import TestClient
@@ -19,6 +20,28 @@ def test_health() -> None:
     response = client().get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_preview_lookup_error_is_persisted_and_stream_closes_on_retry() -> None:
+    test_client = client()
+    conversation = test_client.post(
+        "/api/conversations", json={"title": "Preview", "agent_ids": ["preview-agent"]}
+    ).json()
+    base = f"/api/conversations/{conversation['id']}/messages"
+    response = test_client.post(
+        f"{base}/stream", json={"content": "@PreviewAgent 打开 changeset_000000000000"}
+    )
+    assert response.status_code == 200
+    [user, failure] = test_client.get(base).json()
+    retry = test_client.post(f"{base}/{user['id']}/regenerate/stream")
+    for streamed in (response, retry):
+        events = {}
+        for frame in streamed.text.strip().split("\n\n"):
+            event, data = frame.splitlines()
+            events[event.removeprefix("event: ")] = json.loads(data.removeprefix("data: "))
+        assert events["agent_failed"]["message"]["error"]["code"] == "preview_version_not_found"
+        assert events["done"]["agent_messages"][0]["status"] == "failed"
+    assert failure["error"]["code"] == "preview_version_not_found"
 
 
 def test_create_conversation_and_send_orchestrated_message() -> None:

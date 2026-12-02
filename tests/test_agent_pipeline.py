@@ -331,3 +331,104 @@ async def test_explicit_preview_returns_manual_link_without_changing_status(
     after = await change_set_service.get("ws-preview", before.id)
     assert after.status == "ready"
     assert after.preview_report is None
+
+
+@pytest.mark.asyncio
+async def test_streamed_preview_targets_repaired_candidate_after_review(tmp_path: Path) -> None:
+    service, change_sets, _ = build_services(tmp_path, EvidenceBlockerReviewAgent())
+    events = [
+        (event, data)
+        async for event, data in service.stream_for_message(
+            AgentRunInput(
+                conversation_id="conv-preview",
+                workspace_id="ws-preview",
+                user_message="@Orchestrator 做一个待办页面，完成后让我看看效果",
+            )
+        )
+    ]
+    candidates = await change_sets.list("ws-preview")
+    repaired = next(item for item in candidates if item.repair_count == 1)
+    results = [data["result"] for event, data in events if event == "agent_done"]
+    assert [result["agent_id"] for result in results] == [
+        "orchestrator",
+        "code-agent",
+        "review-agent",
+        "code-agent",
+        "review-agent",
+        "preview-agent",
+    ]
+    assert results[-1]["artifacts"][0]["data"]["change_set_id"] == repaired.id
+    assert repaired.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_preview_respects_explicit_version_and_does_not_fall_back(tmp_path: Path) -> None:
+    service, change_sets, _ = build_services(tmp_path, PassingReviewAgent())
+    run_input = AgentRunInput(
+        conversation_id="conv-preview",
+        workspace_id="ws-preview",
+        user_message="@CodeAgent build a page",
+    )
+    await service.run_for_message(run_input)
+    [historical] = await change_sets.list(run_input.workspace_id)
+    await change_sets.promote(
+        run_input.workspace_id, historical.id, preview_page_url="/preview-page"
+    )
+    await service.run_for_message(run_input)
+
+    async def preview(message: str, **context: str) -> AgentRunResult:
+        [result] = await service.run_for_message(
+            run_input.model_copy(update={"user_message": message, "context": context})
+        )
+        return result
+
+    result = await preview("@PreviewAgent 打开上一次合入的版本")
+    assert result.artifacts[0].data["scope"] == "historical"
+    assert result.artifacts[0].data["change_set_id"] == historical.id
+    result = await preview(f"@PreviewAgent 打开 {historical.id.removeprefix('changeset_')[:10]}")
+    assert result.artifacts[0].data["change_set_id"] == historical.id
+    result = await preview("@PreviewAgent 看这个版本", reply_to_change_set_id=historical.id)
+    assert result.artifacts[0].data["change_set_id"] == historical.id
+    result = await preview("@PreviewAgent 打开正式版")
+    assert result.artifacts[0].data["scope"] == "workspace"
+    assert "change_set_id" not in result.artifacts[0].data
+    result = await preview("@PreviewAgent 打开 changeset_000000000000")
+    assert result.error is not None
+    assert result.error.code == "preview_version_not_found"
+    assert not result.artifacts
+
+
+@pytest.mark.asyncio
+async def test_previous_preview_skips_reapplied_version_and_lists_history(tmp_path: Path) -> None:
+    service, change_sets, _ = build_services(tmp_path, PassingReviewAgent())
+    workspace_id = "ws-preview"
+    run_input = AgentRunInput(
+        conversation_id="conv-preview",
+        workspace_id=workspace_id,
+        user_message="@CodeAgent build a page",
+    )
+    await service.run_for_message(run_input)
+    [first] = await change_sets.list(workspace_id)
+    await change_sets.promote(workspace_id, first.id, preview_page_url="/preview-page")
+    await service.run_for_message(run_input)
+    second = next(item for item in await change_sets.list(workspace_id) if item.id != first.id)
+    await change_sets.promote(workspace_id, second.id, preview_page_url="/preview-page")
+    await change_sets.revert(workspace_id, second.id)
+    reapplied = await change_sets.prepare_reapply(workspace_id, second.id)
+    assert second.review_report is not None
+    await change_sets.set_review_report(workspace_id, reapplied.id, second.review_report)
+    await change_sets.promote(workspace_id, reapplied.id, preview_page_url="/preview-page")
+
+    [previous] = await service.run_for_message(
+        run_input.model_copy(update={"user_message": "@PreviewAgent 给我上一个版本的候选预览链接"})
+    )
+    assert previous.artifacts[0].data["change_set_id"] == first.id
+    [history] = await service.run_for_message(
+        run_input.model_copy(update={"user_message": "@PreviewAgent 现在的历史版本有哪些"})
+    )
+    assert [item.data["change_set_id"] for item in history.artifacts] == [
+        reapplied.id,
+        second.id,
+        first.id,
+    ]
+    assert "同版代码" in history.content

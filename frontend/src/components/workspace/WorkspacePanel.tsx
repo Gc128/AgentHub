@@ -440,14 +440,14 @@ export function WorkspacePanel({
           }
           size="small"
         >
-          打开预览
+          打开正式版
         </Button>
       </div>
 
       <section className="workspace-section workspace-candidate-section">
         <div className="workspace-section-title">
           <EyeOutlined />
-          <h3>候选 Preview</h3>
+          <h3>候选预览</h3>
           <Tag>{candidateChangeSets.length}</Tag>
         </div>
         {candidateChangeSets.length > 0 ? (
@@ -580,6 +580,7 @@ export function WorkspacePanel({
             {appliedDiffGroups.map((group) => {
               const reverted = group.records.every((record) => record.reverted_at)
               const firstRecord = group.records[0]
+              const historicalVersion = changeSets.find((item) => item.id === group.changeSetId)
               return (
               <article className="workspace-change-row" key={group.id}>
                 <div className="workspace-change-summary">
@@ -595,6 +596,15 @@ export function WorkspacePanel({
                   </div>
                   <div className="workspace-change-actions">
                     <Tag>{group.records.length} 个文件</Tag>
+                    {historicalVersion?.entry_path ? (
+                      <Button
+                        icon={<EyeOutlined />}
+                        onClick={() => setPreviewingCandidateId(historicalVersion.id)}
+                        size="small"
+                      >
+                        历史预览
+                      </Button>
+                    ) : null}
                   {reverted && group.changeSetId ? (
                     <Button
                       loading={reapplyingChangeSetId === group.changeSetId}
@@ -690,7 +700,7 @@ export function WorkspacePanel({
         open={Boolean(previewingCandidate)}
         title={
           <div className="candidate-preview-modal-title">
-            <span>候选隔离预览</span>
+            <span>{previewingCandidate?.status === 'promoted' ? '历史版本预览' : '候选隔离预览'}</span>
             {previewingCandidate ? (
               <Tag>{getChangeSetStatusLabel(previewingCandidate.status)}</Tag>
             ) : null}
