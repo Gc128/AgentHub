@@ -41,6 +41,40 @@
 </p>
 <p align="center"><sub>生成的代码可以直接在聊天里查看。</sub></p>
 
+代码会按文件展示，聊天中也会列出这次生成的候选文件，方便核对改动范围。
+
+<p align="center">
+  <img src="images/image2.png" alt="聊天中展示 JavaScript 代码和三份候选文件的清单" width="900" />
+</p>
+<p align="center"><sub>继续查看 JavaScript 代码，并核对本次准备写入的三个文件。</sub></p>
+
+生成候选文件后，还可以查看改动对比和审查意见，再决定是否应用。
+
+<p align="center">
+  <img src="images/image3.png" alt="查看候选文件的 Diff、代码审查结果和工作区变更历史" width="900" />
+</p>
+<p align="center"><sub>对照 Diff 和 Review Agent 的审查结果；应用后的改动会留在变更历史中，支持整组回退。</sub></p>
+
+### 让 Preview Agent 帮你看页面
+
+想看看页面做得怎么样，直接在聊天中 `@PreviewAgent` 即可。它能打开当前使用的页面、尚未合入的候选页面，也能带你回看以前合入的版本，方便比较每次修改后的效果。
+
+| 你想看什么 | 可以这样问 |
+| --- | --- |
+| 当前正式页面 | `@PreviewAgent 打开正式版` |
+| 准备合入的候选页面 | `@PreviewAgent 打开候选版` |
+| 过去合入过哪些版本 | `@PreviewAgent 历史版本有哪些` |
+| 最近一次合入的页面 | `@PreviewAgent 打开上一次合入的版本` |
+| 再往前的一个版本 | `@PreviewAgent 打开上一个版本` |
+| 指定的某一版 | `@PreviewAgent 打开 changeset_...`；也可以引用那条变更消息，说 `@PreviewAgent 看这个版本` |
+
+下面的演示中，Preview Agent 列出了两次合入记录。每条记录都附有“打开预览”入口，点一下就能查看当时的页面。
+
+<p align="center">
+  <a href="images/image4.png"><img src="images/image4.png" alt="Preview Agent 列出历史版本，并提供每个版本的页面预览入口" width="900" /></a>
+</p>
+<p align="center"><sub>在聊天中查找历史版本，选择想看的页面；点击图片可查看大图。</sub></p>
+
 ### 也可以创建自己的 Agent
 
 除了内置的开发帮手，你还可以给自定义 Agent 设定角色与任务，例如写作助手。在管理界面填写指令、测试回答，启用后就能在会话中 `@` 它。
